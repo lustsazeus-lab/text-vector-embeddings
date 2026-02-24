@@ -56,5 +56,6 @@
         "type": "boolean"
       }
     }
-  }
+  },
+  "homepage_url": "https://text-vector-embed-f320.deno.dev"
 }
