@@ -29,16 +29,31 @@ type IssueNodeResponse = IssueGraphqlResponse | { node: null };
 type IssueCommentSummary = {
   id: number;
   body?: string | null;
+  user?: {
+    login?: string | null;
+  } | null;
 };
 
 function hasIssueNode(response: IssueNodeResponse): response is IssueGraphqlResponse {
   return response.node !== null;
 }
 
+// Unique marker added to each matchmaking comment to identify it reliably.
+// Uses a hash so it's deterministic per-issue and resistant to body-text changes.
+function getCommentMarker(issueNodeId: string): string {
+  // Simple hash for the marker — stable per issue, unlikely to collide
+  let hash = 0;
+  for (let i = 0; i < issueNodeId.length; i++) {
+    hash = (Math.imul(31, hash) + issueNodeId.charCodeAt(i)) | 0;
+  }
+  return `<!-- mm-${Math.abs(hash).toString(36)} -->`;
+}
+
 export async function issueMatchingWithComment(context: Context<"issues.opened" | "issues.edited" | "issues.labeled">) {
   const { logger, octokit, payload } = context;
   const issue = payload.issue;
   const commentStart = ">The following contributors may be suitable for this task:";
+  const marker = getCommentMarker(issue.node_id);
 
   const result = await issueMatching(context);
 
@@ -48,19 +63,29 @@ export async function issueMatchingWithComment(context: Context<"issues.opened" 
 
   const { matchResultArray, sortedContributors } = result;
 
-  // Fetch if any previous comment exists
+  // Get bot's GitHub login so we only touch our own comments
+  let botLogin: string;
+  try {
+    const me = await octokit.rest.users.getAuthenticated();
+    botLogin = me.data.login;
+  } catch {
+    logger.warn("Could not determine bot login; using payload.sender as fallback");
+    botLogin = payload.sender?.login || "";
+  }
+
+  // Fetch all comments on this issue
   const listIssues = (await octokit.paginate(octokit.rest.issues.listComments, {
     owner: payload.repository.owner.login,
     repo: payload.repository.name,
     issue_number: issue.number,
   })) as IssueCommentSummary[];
 
-  //Check if the comment already exists
-  const existingComment = listIssues.find((comment) => comment.body && comment.body.includes(">[!NOTE]" + "\n" + commentStart));
+  // Filter to only our bot's comments, then find the one with our marker
+  const ourComments = listIssues.filter((c) => c.user?.login === botLogin);
+  const existingComment = ourComments.find((comment) => comment.body && comment.body.includes(commentStart) && comment.body.includes(marker));
 
   if (matchResultArray.size === 0) {
     if (existingComment) {
-      // If the comment already exists, delete it
       await octokit.rest.issues.deleteComment({
         owner: payload.repository.owner.login,
         repo: payload.repository.name,
@@ -75,24 +100,49 @@ export async function issueMatchingWithComment(context: Context<"issues.opened" 
   const numToShow = context.config.alwaysRecommend || 3;
   const limitedContributors = new Map(sortedContributors.slice(0, numToShow).map(({ login, matches }) => [login, matches]));
 
-  const comment = commentBuilder(limitedContributors);
+  const commentBody = commentBuilder(limitedContributors) + "\n\n" + marker;
 
-  logger.debug("Comment to be added", { comment });
+  logger.debug("Comment to be added", { comment: commentBody });
 
   if (existingComment) {
     await context.octokit.rest.issues.updateComment({
       owner: payload.repository.owner.login,
       repo: payload.repository.name,
       comment_id: existingComment.id,
-      body: comment,
+      body: commentBody,
     });
   } else {
-    await context.octokit.rest.issues.createComment({
-      owner: payload.repository.owner.login,
-      repo: payload.repository.name,
-      issue_number: payload.issue.number,
-      body: comment,
-    });
+    try {
+      await context.octokit.rest.issues.createComment({
+        owner: payload.repository.owner.login,
+        repo: payload.repository.name,
+        issue_number: payload.issue.number,
+        body: commentBody,
+      });
+    } catch (error) {
+      // Handle race condition: another invocation created the comment between our list and create.
+      // 422 = "validation failed" — GitHub returns this when comment already exists (rare race).
+      if (error instanceof Error && error.message.includes("422")) {
+        logger.debug("Race condition: comment was created by another invocation, re-fetching and updating");
+        const refreshed = (await octokit.paginate(octokit.rest.issues.listComments, {
+          owner: payload.repository.owner.login,
+          repo: payload.repository.name,
+          issue_number: issue.number,
+        })) as IssueCommentSummary[];
+        const refreshedOurComments = refreshed.filter((c) => c.user?.login === botLogin);
+        const raceComment = refreshedOurComments.find((c) => c.body && c.body.includes(commentStart) && c.body.includes(marker));
+        if (raceComment) {
+          await context.octokit.rest.issues.updateComment({
+            owner: payload.repository.owner.login,
+            repo: payload.repository.name,
+            comment_id: raceComment.id,
+            body: commentBody,
+          });
+        }
+      } else {
+        throw error;
+      }
+    }
   }
 }
 
